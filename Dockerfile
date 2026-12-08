@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
 
 # ---------- étape 1 : installer les dépendances dans un dossier isolé
-FROM python:3.12-slim AS build
+FROM python:3.15-slim AS build
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir \
     --prefix=/install -r requirements.txt
 
 # ---------- étape 2 : image finale, sans outils de build
-FROM python:3.12-slim
+FROM python:3.15-slim
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION} \
     PYTHONDONTWRITEBYTECODE=1 \
