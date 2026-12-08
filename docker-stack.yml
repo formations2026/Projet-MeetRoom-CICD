@@ -1,0 +1,76 @@
+# MeetRoom sur Docker Swarm (Docker Desktop : un seul nœud suffit).
+#   docker swarm init
+#   docker secret create db_password secrets/db_password.txt
+#   docker stack deploy -c docker-stack.yml meetroom
+# Image utilisée : variable MEETROOM_IMAGE, sinon meetroom:1.0.0 (construite en local).
+
+services:
+  api:
+    image: ${MEETROOM_IMAGE:-meetroom:1.0.0}
+    environment:
+      DATABASE_URL: postgresql+psycopg://meetroom:{password}@db:5432/meetroom
+      DATABASE_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    networks: [back]
+    deploy:
+      replicas: 3
+      update_config:
+        parallelism: 1          # une tâche à la fois
+        delay: 5s
+        order: start-first      # la nouvelle démarre avant l'arrêt de l'ancienne
+        monitor: 60s            # surveillance après chaque tâche mise à jour
+        failure_action: rollback
+      rollback_config:
+        parallelism: 1
+        order: stop-first
+      restart_policy:
+        condition: on-failure
+        max_attempts: 5
+
+  nginx:
+    image: nginx:stable-alpine
+    ports:
+      - target: 80
+        published: 8080
+        mode: ingress           # routing mesh : le port répond sur chaque nœud
+    configs:
+      - source: nginx_conf
+        target: /etc/nginx/conf.d/default.conf
+    networks: [back]
+    deploy:
+      replicas: 2
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: meetroom
+      POSTGRES_DB: meetroom
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meetroom -d meetroom"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [back]
+    deploy:
+      replicas: 1               # une base = un seul réplica, épinglé au manager
+      placement:
+        constraints: [node.role == manager]
+
+networks:
+  back:
+    driver: overlay
+
+volumes:
+  pgdata: {}
+
+secrets:
+  db_password:
+    external: true              # créé avant le déploiement : docker secret create
+
+configs:
+  nginx_conf:
+    file: ./nginx/default.conf
