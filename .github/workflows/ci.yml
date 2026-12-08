@@ -1,1 +1,131 @@
+# Pipeline MeetRoom : tests + rapport -> image -> analyse des failles -> GHCR
+# Les actions tierces sont épinglées par SHA de commit (version en commentaire).
+# Dependabot (écosystème github-actions) propose les mises à jour de ces SHA.
+name: CI MeetRoom
 
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["docs/**", "**.md"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "30 6 * * 1"        # lundi 6 h 30 UTC (1 h 30 à Montréal en hiver)
+  workflow_dispatch:
+    inputs:
+      publier:
+        description: "Publier l'image dans GHCR ?"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - name: Qualité du code (ruff)
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Tests et couverture
+        run: pytest --junitxml=reports/junit.xml --cov=app --cov-report=html:reports/couverture --cov-report=term
+      - name: Conserver le rapport
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()              # même (surtout) si les tests échouent
+        with:
+          name: rapport-tests
+          path: reports/
+          retention-days: 14
+
+  image:
+    name: image
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write             # publier dans GHCR
+      security-events: write      # envoyer le rapport SARIF (onglet Security)
+    env:
+      PUBLIER: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publier) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Calculer les tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+
+      - name: Construire (image locale, pas encore publiée)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: meetroom:ci
+          build-args: APP_VERSION=${{ github.ref_name }}-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Analyse des failles connues (bloquante)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image-ref: meetroom:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: Analyse au format SARIF (pour l'onglet Security)
+        if: always()
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image-ref: meetroom:ci
+          severity: CRITICAL,HIGH,MEDIUM
+          ignore-unfixed: true
+          format: sarif
+          output: trivy.sarif
+          skip-setup-trivy: true
+
+      - name: Envoyer le SARIF
+        if: always() && hashFiles('trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+
+      - name: Connexion à GHCR
+        if: env.PUBLIER == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publier dans GHCR
+        if: env.PUBLIER == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: APP_VERSION=${{ github.ref_name }}-${{ github.sha }}
+          cache-from: type=gha
