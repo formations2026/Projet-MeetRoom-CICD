@@ -14,6 +14,12 @@ ENV APP_VERSION=${APP_VERSION} \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 WORKDIR /app
+# CORRECTIF SÉCURITÉ : appliquer les mises à jour Debian publiées depuis la
+# construction de python:3.12-slim (ex. OpenSSL, zstd signalés par Trivy).
+# Sans cette étape, le scan bloque la publication sur des failles déjà corrigées.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=build /install /usr/local
 COPY app/ ./app
 # utilisateur non root ; /app lui appartient pour la base SQLite par défaut
